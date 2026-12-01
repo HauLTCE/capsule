@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "capsule-cli"
+version = "1.0.0"
+description = "Time-travel flight recorder and 2-second localhost bug reproduction CLI"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "GPL-3.0-or-later"}
+authors = [{name = "Capsule Contributors"}]
+dependencies = []
+
+[project.scripts]
+capsule = "capsule.cli:main"
