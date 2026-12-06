@@ -58,6 +58,7 @@ class CapsulePacker:
         strict_redact: bool = False,
         custom_sensitive_keys: Optional[Iterable[str]] = None,
         include_os_env: bool = True,
+        redact_pii: bool = False,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         # Resolve state_dir relative to repo_dir if relative
@@ -86,6 +87,7 @@ class CapsulePacker:
         self.strict_redact = strict_redact
         self.custom_sensitive_keys = custom_sensitive_keys
         self.include_os_env = include_os_env
+        self.redact_pii = redact_pii
 
     @staticmethod
     def _auto_discover_sqlite(root: Path) -> Optional[Path]:
@@ -229,11 +231,14 @@ class CapsulePacker:
         sign_key: Optional[str] = None,
         raw_json: bool = False,
         reference_time: Optional[float] = None,
+        request_id: Optional[str] = None,
+        status_code: Optional[int] = None,
     ) -> Tuple[CapsuleBundle, Dict[str, Any]]:
         """Packs the capsule bundle and saves it to `out_path`."""
         scrubber = SecretScrubber(
             strict_mode=self.strict_redact,
             custom_sensitive_keys=self.custom_sensitive_keys,
+            redact_pii=self.redact_pii,
         )
 
         # 1. Select HTTP requests from FlightRecorder
@@ -241,6 +246,8 @@ class CapsulePacker:
             time_window_seconds=time_window_seconds,
             last_error=last_error,
             reference_time=reference_time,
+            request_id=request_id,
+            status_code=status_code,
         )
 
         # Extract DB rows BEFORE scrubbing the request (so request parameter hints match real DB IDs)

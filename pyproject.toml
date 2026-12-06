@@ -4,13 +4,40 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "capsule-cli"
-version = "1.0.0"
-description = "Time-travel flight recorder and 2-second localhost bug reproduction CLI"
+version = "1.1.0"
+description = "Localhost flight recorder and 2-second bug reproduction CLI for WSGI, ASGI, and HTTP services."
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "GPL-3.0-or-later"}
-authors = [{name = "Capsule Contributors"}]
+license = { text = "MIT" }
+authors = [{ name = "Hau Le" }]
+keywords = [
+  "debugging",
+  "flight-recorder",
+  "wsgi",
+  "asgi",
+  "sqlite",
+  "replay",
+  "repro",
+  "http",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
 dependencies = []
 
 [project.scripts]
 capsule = "capsule.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["capsule*"]
