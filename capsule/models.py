@@ -57,6 +57,11 @@ class HttpExchange:
     client_ip: str = "127.0.0.1"
 
     @property
+    def touched_row_hints(self) -> Dict[str, List[Any]]:
+        """PEP 8 alias for `touched_row_Hints`."""
+        return self.touched_row_Hints
+
+    @property
     def is_error(self) -> bool:
         """Returns True if this exchange represents a failed request or unhandled exception."""
         return (
@@ -72,6 +77,8 @@ class HttpExchange:
     def from_dict(cls, data: Dict[str, Any]) -> "HttpExchange":
         known = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in known}
+        if "touched_row_hints" in data and "touched_row_Hints" not in filtered:
+            filtered["touched_row_Hints"] = data["touched_row_hints"]
         return cls(**filtered)
 
 

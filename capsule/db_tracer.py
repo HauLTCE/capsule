@@ -24,6 +24,16 @@ class SQLQueryAnalyzer:
         re.compile(r"\bUPDATE\s+[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?", re.IGNORECASE),
         re.compile(r"\bDELETE\s+FROM\s+[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?", re.IGNORECASE),
         re.compile(r"\bTABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?", re.IGNORECASE),
+        re.compile(r"\bREPLACE\s+INTO\s+[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?", re.IGNORECASE),
+    )
+
+    LIKE_PATTERN: re.Pattern[str] = re.compile(
+        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?\s+LIKE\s+'([^']*)'",
+        re.IGNORECASE,
+    )
+    BETWEEN_PATTERN: re.Pattern[str] = re.compile(
+        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?\s+BETWEEN\s+(-?\d+(?:\.\d+)?)\s+AND\s+(-?\d+(?:\.\d+)?)",
+        re.IGNORECASE,
     )
 
     # Matches col = 'val', col = 123, table.col = 'val'
@@ -110,6 +120,19 @@ class SQLQueryAnalyzer:
                     _add(col, int(tok))
                 elif re.match(r"^-?\d+\.\d+$", tok):
                     _add(col, float(tok))
+
+        for match in cls.LIKE_PATTERN.finditer(sql):
+            _tbl, col, raw_pat = match.groups()
+            cleaned_pat = raw_pat.strip("%_")
+            if cleaned_pat:
+                _add(col, cleaned_pat)
+
+        for match in cls.BETWEEN_PATTERN.finditer(sql):
+            _tbl, col, low_s, high_s = match.groups()
+            low_v: Any = int(low_s) if "." not in low_s else float(low_s)
+            high_v: Any = int(high_s) if "." not in high_s else float(high_s)
+            _add(col, low_v)
+            _add(col, high_v)
 
         return hints
 
@@ -249,6 +272,13 @@ class DatabaseSnapshotter:
         for k, v_list in (exchange.query_params or {}).items():
             for v in v_list:
                 _add(k, v)
+
+        # 4b. Form-urlencoded body (classic Django/Flask/HTML forms)
+        if exchange.request_body and "application/x-www-form-urlencoded" in (exchange.request_content_type or "").lower():
+            from urllib.parse import parse_qs as _parse_qs
+            for k, v_list in _parse_qs(exchange.request_body, keep_blank_values=False).items():
+                for v in v_list:
+                    _add(k, v)
 
         # 5. JSON request body fields
         if exchange.request_body:

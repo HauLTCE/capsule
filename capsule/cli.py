@@ -22,6 +22,7 @@ from .engine import (
 )
 from .models import CapsuleBundle, CapsuleError
 from .recorder import CapsuleReverseProxy, FlightRecorder
+from .exporters import CapsuleExporter, re_redact_bundle
 from .serializer import CapsuleSerializer
 
 
@@ -42,6 +43,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         env_files=args.env_file if args.env_file else None,
         strict_redact=args.strict_redact,
         custom_sensitive_keys=args.redact_key if args.redact_key else None,
+        redact_pii=getattr(args, "redact_pii", False),
     )
     bundle, file_meta = packer.pack(
         out_path=args.out,
@@ -49,6 +51,8 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         last_error=args.last_error,
         sign_key=args.sign_key,
         raw_json=(args.format == "json"),
+        request_id=getattr(args, "request_id", None),
+        status_code=getattr(args, "status", None),
     )
     elapsed_ms = round((time.time() - start_ts) * 1000.0, 1)
 
@@ -230,8 +234,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    b1, _ = CapsuleSerializer.load(args.capsule_1)
-    b2, _ = CapsuleSerializer.load(args.capsule_2)
+    sk = getattr(args, "sign_key", None)
+    b1, _ = CapsuleSerializer.load(args.capsule_1, sign_key=sk)
+    b2, _ = CapsuleSerializer.load(args.capsule_2, sign_key=sk)
     diff_result = CapsuleDiffer.diff_bundles(b1, b2)
     if args.json:
         print(json.dumps(diff_result, indent=2))
@@ -341,12 +346,102 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if git_ok else 1
 
 
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    bundle, _ = CapsuleSerializer.load(args.capsule_file, sign_key=args.sign_key)
+    fmt = args.format.lower()
+    if fmt == "curl":
+        output = CapsuleExporter.to_curl(bundle, target_base_url=args.target) + "\n"
+    elif fmt == "har":
+        output = json.dumps(CapsuleExporter.to_har(bundle), indent=2) + "\n"
+    elif fmt == "markdown":
+        output = CapsuleExporter.to_markdown(bundle)
+    elif fmt == "pytest":
+        output = CapsuleExporter.to_pytest(bundle, capsule_filename=Path(args.capsule_file).name)
+    else:
+        raise CapsuleError(f"Unsupported export format: {fmt}")
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(output, encoding="utf-8")
+        print(f"Exported {fmt} -> {out_p}")
+    else:
+        print(output, end="")
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    res = CapsuleSerializer.verify(args.capsule_file, sign_key=args.sign_key)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["valid"]:
+        print(f"VALID: {args.capsule_file} (format={res['format']}, signed={res['signed']}, sha256={res['sha256'][:16]}...)")
+    else:
+        print(f"INVALID: {args.capsule_file} ({res['error']})", file=sys.stderr)
+    return 0 if res["valid"] else 1
+
+
+def _cmd_redact(args: argparse.Namespace) -> int:
+    bundle, meta = CapsuleSerializer.load(args.capsule_file, sign_key=args.sign_key)
+    cleaned = re_redact_bundle(
+        bundle,
+        strict_mode=args.strict_redact,
+        custom_sensitive_keys=args.redact_key or None,
+        redact_pii=args.redact_pii,
+    )
+    out_meta = CapsuleSerializer.save(
+        cleaned,
+        args.out,
+        sign_key=args.sign_key,
+        raw_json=(meta.get("format") == "json"),
+    )
+    if args.json:
+        print(json.dumps({"status": "redacted", "out_path": out_meta["path"], "redacted_count": cleaned.environment.redacted_count}, indent=2))
+    else:
+        print(f"Re-redacted archive -> {out_meta['path']} ({cleaned.environment.redacted_count} total redactions)")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    rec = FlightRecorder(args.state_dir)
+    exchanges = rec.get_exchanges()
+    logs = rec.get_logs()
+    errors = [e for e in exchanges if e.is_error]
+    info = {
+        "state_dir": str(rec.state_dir),
+        "exchanges_count": len(exchanges),
+        "errors_count": len(errors),
+        "logs_count": len(logs),
+        "latest_request_id": exchanges[-1].request_id if exchanges else None,
+        "latest_error_id": errors[-1].request_id if errors else None,
+        "meta": rec.read_meta(),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"FlightRecorder state: {info['state_dir']}")
+        print(f"  Exchanges : {info['exchanges_count']} ({info['errors_count']} errors)")
+        print(f"  App logs  : {info['logs_count']}")
+        if info["latest_error_id"]:
+            print(f"  Last error: {info['latest_error_id']}")
+    return 0
+
+
+def _cmd_clear(args: argparse.Namespace) -> int:
+    rec = FlightRecorder(args.state_dir)
+    rec.clear()
+    print(f"Cleared flight recorder state in {rec.state_dir}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="capsule",
         description="Capsule: Time-travel flight recorder & 2-second local bug reproduction CLI.",
     )
-    parser.add_argument("--version", action="version", version="capsule 1.0.0")
+    parser.add_argument("--version", action="version", version="capsule 1.1.0")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # 1. capsule pack
@@ -426,6 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    pack_p.add_argument("--request-id", default=None, help="Pack a specific request ID (full or prefix).")
+    pack_p.add_argument("--status", type=int, default=None, help="Pack the most recent request with this HTTP status code.")
+    pack_p.add_argument("--redact-pii", action="store_true", help="Also scrub email addresses and non-loopback IPv4 addresses.")
     pack_p.set_defaults(func=_cmd_pack)
 
     # 2. capsule replay
@@ -509,6 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff_p.add_argument("capsule_1", help="First .capsule file.")
     diff_p.add_argument("capsule_2", help="Second .capsule file.")
     diff_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    diff_p.add_argument("--sign-key", default=None, help="Optional HMAC verification key for signed archives.")
     diff_p.set_defaults(func=_cmd_diff)
 
     # 5. capsule proxy
@@ -539,6 +638,45 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p = subparsers.add_parser("doctor", help="Check system dependencies and readiness.")
     doc_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     doc_p.set_defaults(func=_cmd_doctor)
+
+
+    # 8. capsule export
+    exp_p = subparsers.add_parser("export", help="Export a .capsule archive to cURL, HAR 1.2, Markdown, or pytest.")
+    exp_p.add_argument("capsule_file", help="Path to the .capsule file.")
+    exp_p.add_argument("--format", "-f", choices=("curl", "har", "markdown", "pytest"), default="curl")
+    exp_p.add_argument("--target", default=None, help="Override base URL for cURL export.")
+    exp_p.add_argument("--out", "-o", default=None, help="Write export output to file.")
+    exp_p.add_argument("--sign-key", default=None, help="Optional HMAC verification key.")
+    exp_p.set_defaults(func=_cmd_export)
+
+    # 9. capsule verify
+    ver_p = subparsers.add_parser("verify", help="Verify archive integrity, SHA-256 digest, and optional HMAC signature.")
+    ver_p.add_argument("capsule_file", help="Path to the .capsule file.")
+    ver_p.add_argument("--sign-key", default=None, help="Optional HMAC verification key.")
+    ver_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    ver_p.set_defaults(func=_cmd_verify)
+
+    # 10. capsule redact
+    red_p = subparsers.add_parser("redact", help="Re-scrub an existing .capsule archive with stricter rules.")
+    red_p.add_argument("capsule_file", help="Input .capsule file.")
+    red_p.add_argument("--out", "-o", required=True, help="Output .capsule file.")
+    red_p.add_argument("--strict-redact", action="store_true", help="Use literal [REDACTED] placeholders.")
+    red_p.add_argument("--redact-key", action="append", default=[], help="Additional sensitive key to scrub.")
+    red_p.add_argument("--redact-pii", action="store_true", help="Also scrub emails and non-loopback IPv4s.")
+    red_p.add_argument("--sign-key", default=None, help="Optional HMAC key.")
+    red_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    red_p.set_defaults(func=_cmd_redact)
+
+    # 11. capsule status
+    st_p = subparsers.add_parser("status", help="Show buffered requests and logs in .capsule_state.")
+    st_p.add_argument("--state-dir", default=FlightRecorder.DEFAULT_STATE_DIR, help="State directory.")
+    st_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    st_p.set_defaults(func=_cmd_status)
+
+    # 12. capsule clear
+    cl_p = subparsers.add_parser("clear", help="Clear recorded exchanges and logs from .capsule_state.")
+    cl_p.add_argument("--state-dir", default=FlightRecorder.DEFAULT_STATE_DIR, help="State directory.")
+    cl_p.set_defaults(func=_cmd_clear)
 
     return parser
 

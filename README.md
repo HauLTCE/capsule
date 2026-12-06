@@ -1,234 +1,115 @@
 # capsule
 
-Sometimes a bug only exists on one person's localhost. The request was made with a particular header, the database had one particular row, a feature flag was set in a local `.env`, and the working tree had an uncommitted change that never made it into a commit.
+Sometimes a bug only happens on one person's localhost. The request came in with a specific header, the SQLite database had one strange row, a flag was flipped in a local `.env`, and the working tree had an uncommitted edit sitting in a single file.
 
-Asking someone else to reproduce that usually means sending a stack trace, a database dump, a list of environment variables, and a vague description of what they clicked. `capsule` records the useful part of that state and packages it into a small, integrity-checked archive that can be inspected and replayed somewhere else.
+Trying to hand that bug to a teammate usually turns into a long thread of stack traces, screenshots, partial database dumps, and guesswork. `capsule` records the relevant slice of local state—the failing HTTP exchange, the database rows it touched, the local Git diff, scrubbed configuration, and logs—and packs it into one integrity-checked `.capsule` file that anyone can inspect, export, or replay in an isolated sandbox.
+
+> **Note before sharing:** layered redaction helps catch common credentials, tokens, and PII, but it is not a guarantee that an archive is safe to publish. Run `capsule inspect` or `capsule redact --strict-redact` before sending an archive outside your team, and never test against real production data.
+
+## Get started
+
+`capsule` requires Python 3.9 or newer and has zero runtime dependencies outside the Python standard library.
 
 ```bash
-# Record traffic through a local reverse proxy
-capsule proxy --target http://127.0.0.1:8000 --port 8080 --db app.db
+pipx install capsule-cli
+# or
+pip install capsule-cli
+```
 
-# Pack the most recent failed request and the last 30 seconds of context
+From a local clone:
+
+```bash
+git clone https://github.com/HauLTCE/capsule.git
+cd capsule
+pip install -e .
+```
+
+Record traffic by putting the proxy in front of a local server (or wrapping your WSGI/ASGI app), then pack and replay the failure:
+
+```bash
+# 1. Record local HTTP traffic without modifying app code
+capsule proxy --target http://127.0.0.1:8000 --port 8080 --db ./app.db
+
+# 2. Pack the most recent failing request and the last 30 seconds of context
 capsule pack --last-error --time 30 --out checkout_bug.capsule
 
-# Inspect the archive before sharing it
+# 3. Inspect or verify the archive before sharing it
 capsule inspect checkout_bug.capsule
+capsule verify checkout_bug.capsule
 
-# Reconstruct the request in an isolated temporary workspace
+# 4. Replay the failure inside an isolated temporary workspace
 capsule replay checkout_bug.capsule
 ```
 
-The archive can include the failing HTTP exchange, the SQLite rows that request touched, the local Git diff, scrubbed configuration, logs, and a small source snapshot. It is meant to answer one question: **what local state was necessary to reproduce this failure?**
-
-> **Read this before sharing a capsule:** redaction is a safety layer, not a proof that an archive is safe to publish. Inspect the result, use `--strict-redact` when needed, and never put real production data into a capsule just to test the tool.
-
-## A complete local demo
-
-The repository includes a checkout example with a deliberate bug. It creates a temporary project, sends real localhost traffic through the WSGI middleware, packs the failed request, and replays it:
+To see the full flow end to end without setting up your own app, run the built-in checkout demo:
 
 ```bash
 capsule demo --out checkout_bug.capsule
 ```
 
-The demo writes its generated project under `/tmp/capsule_checkout_demo` by default. The output archive is ignored by Git, so running the demo does not add application data to this repository.
+## What's new
 
-To get machine-readable output instead of the terminal summary:
+Version **1.1.0** adds async framework support, export workflows, stricter sanitization, and better archive tooling:
 
-```bash
-capsule demo --json
-```
+- **ASGI 3.0 middleware (`CapsuleASGIMiddleware`)**: drop-in recording for FastAPI, Starlette, Quart, and Litestar alongside existing WSGI middleware.
+- **Standard logging integration (`CapsuleLogHandler`)**: attach directly to Python's `logging` module so structured logs flow into the flight recorder automatically.
+- **Exporters (`capsule export`)**: turn any `.capsule` archive into a copy-pasteable `curl` command, a HAR 1.2 file for browser DevTools, a GitHub Issue Markdown bug report, or a standalone `pytest` regression test.
+- **Archive verification & re-redaction (`capsule verify`, `capsule redact`)**: verify SHA-256 digests and HMAC signatures in CI, or re-scrub an existing archive with `--strict-redact`, extra `--redact-key` rules, or `--redact-pii`.
+- **Buffer inspection (`capsule status`, `capsule clear`)**: check how many requests and logs are sitting in `.capsule_state/` or wipe old sessions from the CLI.
+- **Targeted packing & signed diffs**: pick a specific capture with `capsule pack --request-id` or `--status 400`, and pass `--sign-key` to `capsule diff` for signed archives.
+- **Wider SQL & body analysis**: `SQLQueryAnalyzer` now parses `REPLACE INTO`, `LIKE`, and `BETWEEN` clauses, and request hint extraction now handles `application/x-www-form-urlencoded` forms in addition to JSON.
+- **Expanded secret & PII detection**: catches Hugging Face (`hf_`), Discord, Mailgun, Supabase, and Azure SAS tokens, plus optional `--redact-pii` scrubbing for emails and non-loopback IPv4 addresses, and a proxy `/_capsule/health` check endpoint.
 
-## What `pack` captures
+## Example
 
-`capsule pack` reads from the local flight recorder and builds one bundle from several narrow snapshots.
-
-- **HTTP:** method, URL, path, query parameters, headers, request and response bodies, status code, timing, and any captured exception or traceback.
-- **SQLite:** table definitions, indexes, selected rows, executed queries, and foreign-key parent rows. Identifier-like request values are used to avoid copying an entire database when a smaller slice is enough.
-- **Git:** `HEAD`, branch, staged and unstaged diffs, recent commits, and small untracked source files. `.env` files, databases, bytecode, logs, and other local artifacts are excluded from the untracked-file snapshot.
-- **Environment:** selected runtime variables, dotenv files, and a few conventional JSON configuration files, after scrubbing.
-- **Logs:** structured flight-recorder log entries from the selected time window.
-- **Source:** lightweight `.py`, `.js`, `.ts`, `.sql`, shell, TOML, YAML, and INI files so replay can work without cloning the original repository.
-
-The database support is currently SQLite-specific. A project can still use the HTTP recorder and Git/environment capture without giving Capsule a database connection.
-
-## Redaction is applied in layers
-
-`SecretScrubber` checks keys and values instead of relying on one regular expression. It handles common secret-bearing keys, connection strings, authorization and cookie headers, JSON and form bodies, dotenv files, database columns, credit-card candidates that pass Luhn validation, known token formats, PEM private keys, and high-entropy standalone values.
-
-For example, the following values are scrubbed before they are written into the archive:
-
-```text
-Authorization: Bearer ...
-DATABASE_URL=postgres://user:password@localhost/app
-STRIPE_SECRET_KEY=...
-{
-  "client_secret": "..."
-}
-```
-
-By default, placeholders contain a short deterministic digest so equivalent values can still be compared while inspecting a capsule. If that is not appropriate for your threat model, use:
-
-```bash
-capsule pack --last-error --strict-redact --out checkout_bug.capsule
-```
-
-`--strict-redact` replaces secrets with the literal `[REDACTED]`. Review the archive anyway: unknown secret formats, unusual encodings, and sensitive business data are not guaranteed to be detected.
-
-## Replay modes
-
-`capsule replay` always creates a workspace and materializes the captured database slice before it runs the request. It can then use one of four execution paths:
-
-1. `--target http://localhost:8000` sends the request to an already-running server.
-2. `--spawn-cmd "..."` starts a server command inside the reconstructed workspace.
-3. Without either option, Capsule looks for the bundled WSGI entry point and starts a temporary local server.
-4. If no runnable application is available, it performs a deterministic state simulation using the recorded response and error.
-
-Examples:
-
-```bash
-# Replay against a server you started yourself
-capsule replay checkout_bug.capsule --target http://127.0.0.1:8000
-
-# Start the reconstructed app inside the sandbox
-capsule replay checkout_bug.capsule --spawn-cmd "python app.py"
-
-# Keep the workspace around for debugging instead of deleting it
-capsule replay checkout_bug.capsule --keep-sandbox --sandbox-dir ./replay_workspace
-```
-
-Capsule does not overwrite the current working tree during normal replay. If you provide `--repo`, it clones the source repository into the sandbox before applying the captured state.
-
-## The recorder integrations
-
-For a WSGI application, wrap the app once and point the recorder at the connection used by the request:
+Wrap a WSGI or ASGI app once (or run `capsule proxy`):
 
 ```python
-from capsule import CapsuleWSGIMiddleware, FlightRecorder
+import logging
+from capsule import CapsuleASGIMiddleware, CapsuleLogHandler, FlightRecorder
 
 recorder = FlightRecorder(".capsule_state")
+logging.getLogger().addHandler(CapsuleLogHandler(recorder, level=logging.WARNING))
 
-application = CapsuleWSGIMiddleware(
-    application,
-    recorder=recorder,
-    db_connection_getter=get_db_connection,
-)
+app = CapsuleASGIMiddleware(my_fastapi_app, recorder=recorder)
 ```
 
-`db_connection_getter` is optional. When it returns an active `sqlite3.Connection`, Capsule attaches `SQLiteTracer` for the duration of the request and stores the SQL statements and table hints with the exchange.
-
-If changing the application is not practical, put the proxy in front of it:
+After a failing request hits your server, pack it, verify it, and export a GitHub bug report or `curl` reproducer:
 
 ```bash
-capsule proxy \
-  --target http://127.0.0.1:8000 \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --db ./app.db
+capsule pack --last-error --redact-pii --out order_500.capsule
+capsule export order_500.capsule --format curl --target http://127.0.0.1:8000
+capsule export order_500.capsule --format markdown --out issue.md
+capsule export order_500.capsule --format pytest --out tests/test_order_500.py
 ```
 
-Send local traffic to `http://127.0.0.1:8080` instead of directly to the application. The proxy records the HTTP exchange and keeps the database path in recorder metadata for the later `pack` command.
+Running `capsule replay order_500.capsule` reconstructs the SQLite rows, applies the local Git diff inside a temporary sandbox, replays the request, and reports whether the exact status code and exception reproduced.
 
-## Archives and integrity checks
+## Compatibility and advanced use
 
-Binary capsules have a fixed 80-byte header followed by a zlib-compressed canonical JSON payload. The payload includes a SHA-256 digest. Capsules can also carry an HMAC-SHA256 signature when the producer and consumer share a key:
+- **Python & runtime**: Python 3.9+ on Linux, macOS, and Windows. Standard library only—no external runtime packages required.
+- **Replay modes**: replay against an already-running server (`--target http://127.0.0.1:8000`), spawn a command inside the sandbox (`--spawn-cmd "python app.py"`), auto-boot a bundled WSGI entrypoint, or keep the workspace on disk with `--keep-sandbox --sandbox-dir ./replay_workspace`.
+- **Signed archives**: sign and verify archives with an environment-supplied key:
 
 ```bash
 capsule pack --last-error --sign-key "$CAPSULE_SIGN_KEY" --out signed.capsule
-capsule inspect signed.capsule --sign-key "$CAPSULE_SIGN_KEY"
-capsule replay signed.capsule --sign-key "$CAPSULE_SIGN_KEY"
+capsule verify signed.capsule --sign-key "$CAPSULE_SIGN_KEY"
+capsule diff working.capsule signed.capsule --sign-key "$CAPSULE_SIGN_KEY"
 ```
 
-Use a signing key from a secret manager or shell environment, not from a committed file. A signature verifies integrity and authenticity for someone who already has the key; it does not make the contents safe to disclose.
-
-Raw JSON is available for debugging and interoperability:
+- **Python API**: `CapsulePacker`, `CapsuleReplayer`, `CapsuleDiffer`, `CapsuleExporter`, `CapsuleWSGIMiddleware`, `CapsuleASGIMiddleware`, `CapsuleLogHandler`, `FlightRecorder`, `SecretScrubber`, `CapsuleSerializer`, and `re_redact_bundle` are all exported from `capsule`.
+- **Running tests**:
 
 ```bash
-capsule pack --format json --out checkout_bug.json
+python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-`capsule inspect` is the safer first step before sharing because it shows the request, captured rows, Git state, and redaction summary without replaying the archive.
+## Keep the next update rolling
 
-## Compare two captures
+If `capsule` saved you an afternoon of chasing a "works on my machine" bug and you want to help keep the next update rolling, you can support the project here:
 
-When the same request behaves differently before and after a local change, `capsule diff` compares the target request, captured database rows, Git state, and environment keys:
-
-```bash
-capsule diff working.capsule checkout_bug.capsule
-capsule diff working.capsule checkout_bug.capsule --json
-```
-
-The diff reports what changed; it does not attempt to merge or repair either archive.
-
-## Installation
-
-`capsule` requires Python 3.9 or newer and uses only the Python standard library at runtime.
-
-```bash
-git clone https://github.com/HauLTCE/capsule.git
-cd capsule
-python -m pip install -e .
-
-capsule doctor
-```
-
-You can also run it directly from a checkout without installing the console script:
-
-```bash
-python -m capsule doctor
-python -m capsule inspect checkout_bug.capsule
-```
-
-## Python API
-
-The command-line interface is built on the same classes exposed by the package:
-
-```python
-from capsule import CapsulePacker, CapsuleReplayer
-
-packer = CapsulePacker(
-    state_dir=".capsule_state",
-    repo_dir=".",
-    db_path="app.db",
-)
-bundle, file_meta = packer.pack(
-    out_path="checkout_bug.capsule",
-    time_window_seconds=30,
-    last_error=True,
-)
-
-report = CapsuleReplayer("checkout_bug.capsule").replay()
-print(report["reproduced"])
-```
-
-The lower-level pieces are available too: `FlightRecorder`, `CapsuleWSGIMiddleware`, `CapsuleReverseProxy`, `DatabaseSnapshotter`, `GitCapturer`, `SecretScrubber`, and `CapsuleSerializer` are all exported from `capsule`.
-
-## Repository layout
-
-```text
-capsule/
-  cli.py          command-line entry points
-  engine.py       pack, replay, demo, and diff orchestration
-  recorder.py     rolling HTTP and application-log recorder
-  db_tracer.py    SQLite tracing, row selection, and database replay
-  git_tracker.py  Git state capture and sandbox materialization
-  redactor.py     secret detection and scrubbing
-  serializer.py   binary and JSON capsule format
-  models.py       serializable data models
-
-tests/
-  test_capsule_suite.py
-```
-
-Generated `.capsule` files, `.capsule_state/`, local databases, dotenv files, credentials, virtual environments, caches, logs, and build output are ignored by `.gitignore`. Do not commit real credentials or production records.
-
-## Running tests
-
-The test suite uses `unittest` and covers redaction, SQL analysis, SQLite snapshots, Git reconstruction, archive integrity, middleware, proxy recording, CLI behavior, and end-to-end replay:
-
-```bash
-python -m unittest discover -s tests -p "test_*.py" -v
-```
+[https://paypal.me/HauLTCE](https://paypal.me/HauLTCE)
 
 ## License
 
-[GPL-3.0-or-later](LICENSE)
+`capsule` is released under the [MIT License](LICENSE) — free to use, modify, and embed in personal or commercial projects.

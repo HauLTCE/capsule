@@ -150,6 +150,8 @@ class FlightRecorder:
         time_window_seconds: Optional[float] = 30.0,
         last_error: bool = True,
         reference_time: Optional[float] = None,
+        request_id: Optional[str] = None,
+        status_code: Optional[int] = None,
     ) -> Tuple[Optional[HttpExchange], List[HttpExchange]]:
         """Selects the target exchange (e.g. most recent error) and all exchanges in the time window."""
         window_exchanges = self.get_exchanges(
@@ -168,6 +170,14 @@ class FlightRecorder:
             else:
                 window_exchanges = all_exchanges
 
+        if request_id:
+            for e in reversed(window_exchanges):
+                if e.request_id == request_id or e.request_id.startswith(request_id):
+                    return e, window_exchanges
+        if status_code is not None:
+            matched = [e for e in window_exchanges if e.response_status == status_code]
+            if matched:
+                return matched[-1], window_exchanges
         if last_error:
             errors = [e for e in window_exchanges if e.is_error]
             if errors:

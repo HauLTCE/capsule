@@ -224,3 +224,34 @@ class CapsuleSerializer:
         )
         meta["path"] = str(target.resolve())
         return bundle, meta
+
+    @classmethod
+    def verify(
+        cls,
+        file_path: Union[str, Path],
+        sign_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verifies a .capsule file's format, SHA-256 digest, and optional HMAC signature."""
+        try:
+            bundle, meta = cls.load(file_path, sign_key=sign_key, verify_integrity=True)
+            return {
+                "valid": True,
+                "capsule_id": bundle.capsule_id,
+                "format": meta.get("format"),
+                "signed": meta.get("signed", False),
+                "sha256": meta.get("sha256"),
+                "compressed_size": meta.get("compressed_size"),
+                "uncompressed_size": meta.get("uncompressed_size"),
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "valid": False,
+                "capsule_id": None,
+                "format": None,
+                "signed": False,
+                "sha256": None,
+                "compressed_size": 0,
+                "uncompressed_size": 0,
+                "error": f"{type(exc).__name__}: {exc}",
+            }

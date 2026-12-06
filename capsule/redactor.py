@@ -148,7 +148,15 @@ class SecretScrubber:
         ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")),
         ("BEARER_TOKEN", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")),
         ("BASIC_AUTH", re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}")),
+        ("HUGGINGFACE_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
+        ("DISCORD_TOKEN", re.compile(r"\b[MN][A-Za-z\d]{23,28}\.[\w-]{6}\.[\w-]{27,}\b")),
+        ("MAILGUN_KEY", re.compile(r"\bkey-[0-9a-fA-F]{32}\b")),
+        ("AZURE_SAS_SIG", re.compile(r"(?i)(?<=[?&]sig=)[A-Za-z0-9%+/=]{24,}")),
+        ("SUPABASE_KEY", re.compile(r"\bsbp_[0-9a-fA-F]{40}\b")),
     )
+
+    EMAIL_PII_PATTERN: re.Pattern[str] = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+    IPV4_PII_PATTERN: re.Pattern[str] = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
 
     # Connection URI with embedded credentials: scheme://user:password@host...
     URI_CREDENTIAL_PATTERN: re.Pattern[str] = re.compile(
@@ -176,12 +184,14 @@ class SecretScrubber:
         custom_safe_keys: Optional[Iterable[str]] = None,
         enable_entropy_detection: bool = True,
         entropy_threshold: float = 4.35,
+        redact_pii: bool = False,
     ) -> None:
         self.strict_mode = strict_mode
         self.custom_sensitive_keys = {k.lower() for k in (custom_sensitive_keys or [])}
         self.custom_safe_keys = {k.lower() for k in (custom_safe_keys or [])}
         self.enable_entropy_detection = enable_entropy_detection
         self.entropy_threshold = entropy_threshold
+        self.redact_pii = redact_pii
         self.redacted_count: int = 0
         self.redacted_keys: List[str] = []
 
@@ -318,6 +328,22 @@ class SecretScrubber:
         if result == text and self._looks_like_high_entropy_secret(result):
             self._record_redaction(key_hint or "HIGH_ENTROPY_TOKEN")
             return self.make_placeholder(result, "HIGH_ENTROPY")
+
+        # 5. Optional PII scrubbing (emails and non-loopback IPv4 addresses)
+        if self.redact_pii:
+            def _sub_email(m: re.Match[str]) -> str:
+                self._record_redaction(key_hint or "pii.email")
+                return self.make_placeholder(m.group(0), "PII_EMAIL")
+
+            def _sub_ip(m: re.Match[str]) -> str:
+                ip = m.group(0)
+                if ip in ("127.0.0.1", "0.0.0.0"):
+                    return ip
+                self._record_redaction(key_hint or "pii.ipv4")
+                return self.make_placeholder(ip, "PII_IP")
+
+            result = self.EMAIL_PII_PATTERN.sub(_sub_email, result)
+            result = self.IPV4_PII_PATTERN.sub(_sub_ip, result)
 
         return result
 
