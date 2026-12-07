@@ -2,45 +2,45 @@
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
+
+# Test, coverage, and type-checker output
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.pyre/
+.ruff_cache/
+.hypothesis/
 
 # Packaging and build output
 build/
 dist/
 *.egg-info/
 .eggs/
-wheels/
-sdist/
+pip-wheel-metadata/
 
 # Virtual environments
 .venv/
 venv/
 env/
+env.bak/
+venv.bak/
 
-# Test and linter caches
-.pytest_cache/
-.coverage
-.coverage.*
-htmlcov/
-.mypy_cache/
-.ruff_cache/
-.tox/
-.nox/
-
-# Capsule runtime state and local archives
+# Capsule runtime state and generated archives
 .capsule_state/
 *.capsule
-replay_workspace/
 
-# Local databases and sidecars
+# Local databases and database sidecars
 *.db
 *.sqlite
 *.sqlite3
 *.db-shm
 *.db-wal
 
-# Environment files and credentials
+# Local environment and secret material
 .env
 .env.*
 !.env.example
@@ -49,16 +49,10 @@ replay_workspace/
 *.crt
 *.p12
 *.pfx
-credentials.json
-service-account*.json
-.pypirc
 
-# Logs and scratch files
+# Logs and local application output
 *.log
 logs/
-tmp/
-.tmp/
-.cache/
 
 # Editor and OS files
 .vscode/
@@ -68,3 +62,17 @@ tmp/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local tooling and temporary files
+.claude/
+.python-version
+.pyright/
+.cache/
+.tmp/
+tmp/
+.pypirc
+credentials.json
+service-account*.json
+
+# Keep project-level GitHub configuration reviewable
+# .github/

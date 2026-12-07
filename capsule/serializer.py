@@ -10,7 +10,12 @@ import struct
 from typing import Any, Dict, Optional, Tuple, Union
 import zlib
 
-from .models import CapsuleBundle, CapsuleFormatError, CapsuleIntegrityError
+from .models import (
+    CapsuleBundle,
+    CapsuleFormatError,
+    CapsuleIntegrityError,
+    CapsulePackError,
+)
 
 
 class CapsuleSerializer:
@@ -31,26 +36,46 @@ class CapsuleSerializer:
     VERSION = 1
     FLAG_COMPRESSED = 0b0000_0001
     FLAG_SIGNED = 0b0000_0010
-    HEADER_STRUCT = struct.Struct(">8sBBHI32s32s")  # Total = 8 + 1 + 1 + 2 + 4 + 32 + 32 = 80 bytes
+    KNOWN_FLAGS_MASK = FLAG_COMPRESSED | FLAG_SIGNED
+    HEADER_STRUCT = struct.Struct(">8sBBHI32s32s")  # Total = 80 bytes
+    MAX_ARCHIVE_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit
+    MAX_DECOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MiB zip-bomb guard
+    MAX_UINT32 = 0xFFFFFFFF
 
     @classmethod
-    def dumps_bytes(
+    def _dumps_with_meta(
         cls,
         bundle: CapsuleBundle,
         compress: bool = True,
         sign_key: Optional[str] = None,
         raw_json: bool = False,
-    ) -> bytes:
-        """Serializes a CapsuleBundle to bytes."""
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        bundle_dict = bundle.to_dict()
+
+        if raw_json:
+            if sign_key:
+                raise CapsulePackError(
+                    "HMAC signing is only supported for binary .capsule format, not raw JSON"
+                )
+            raw_bytes = json.dumps(bundle_dict, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            meta = {
+                "format": "json",
+                "version": cls.VERSION,
+                "compressed": False,
+                "signed": False,
+                "compressed_size": len(raw_bytes),
+                "uncompressed_size": len(raw_bytes),
+                "compression_ratio": 1.0,
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            }
+            return raw_bytes, meta
+
         canonical_json = json.dumps(
-            bundle.to_dict(),
+            bundle_dict,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
-
-        if raw_json:
-            return json.dumps(bundle.to_dict(), indent=2, sort_keys=True).encode("utf-8")
 
         sha256_digest = hashlib.sha256(canonical_json).digest()
         flags = 0
@@ -60,6 +85,12 @@ class CapsuleSerializer:
         else:
             payload = canonical_json
 
+        if len(payload) > cls.MAX_UINT32:
+            raise CapsulePackError(
+                f"Serialized payload too large ({len(payload)} bytes; max {cls.MAX_UINT32})"
+            )
+
+        is_signed = bool(sign_key)
         if sign_key:
             flags |= cls.FLAG_SIGNED
             sig_input = (
@@ -83,7 +114,50 @@ class CapsuleSerializer:
             sha256_digest,
             signature,
         )
-        return header + payload
+        raw_bytes = header + payload
+        meta = {
+            "format": "binary",
+            "version": cls.VERSION,
+            "compressed": bool(compress),
+            "signed": is_signed,
+            "compressed_size": len(raw_bytes),
+            "uncompressed_size": len(canonical_json),
+            "compression_ratio": round(len(raw_bytes) / max(1, len(canonical_json)), 4),
+            "sha256": sha256_digest.hex(),
+        }
+        return raw_bytes, meta
+
+    @classmethod
+    def dumps_bytes(
+        cls,
+        bundle: CapsuleBundle,
+        compress: bool = True,
+        sign_key: Optional[str] = None,
+        raw_json: bool = False,
+    ) -> bytes:
+        """Serializes a CapsuleBundle to bytes."""
+        raw_bytes, _ = cls._dumps_with_meta(
+            bundle, compress=compress, sign_key=sign_key, raw_json=raw_json
+        )
+        return raw_bytes
+
+    @classmethod
+    def _safe_decompress(cls, payload: bytes) -> bytes:
+        decompressor = zlib.decompressobj()
+        try:
+            out = decompressor.decompress(payload, cls.MAX_DECOMPRESSED_BYTES + 1)
+            if len(out) > cls.MAX_DECOMPRESSED_BYTES or not decompressor.eof:
+                raise CapsuleIntegrityError(
+                    f"Decompressed payload exceeds safety limit ({cls.MAX_DECOMPRESSED_BYTES} bytes)"
+                )
+            tail = decompressor.flush()
+            if len(out) + len(tail) > cls.MAX_DECOMPRESSED_BYTES:
+                raise CapsuleIntegrityError(
+                    f"Decompressed payload exceeds safety limit ({cls.MAX_DECOMPRESSED_BYTES} bytes)"
+                )
+            return out + tail
+        except zlib.error as exc:
+            raise CapsuleIntegrityError(f"Decompression failed (corrupted payload): {exc}") from exc
 
     @classmethod
     def loads_bytes(
@@ -95,23 +169,34 @@ class CapsuleSerializer:
         """Deserializes bytes into a CapsuleBundle and returns (bundle, format_metadata)."""
         if not data:
             raise CapsuleFormatError("Empty .capsule file")
+        if len(data) > cls.MAX_ARCHIVE_BYTES:
+            raise CapsuleFormatError(
+                f"Archive exceeds maximum allowed size ({cls.MAX_ARCHIVE_BYTES} bytes)"
+            )
 
         # Check if raw JSON format
         stripped = data.lstrip()
         if stripped.startswith(b"{") and not data.startswith(cls.MAGIC):
+            if verify_integrity and sign_key:
+                raise CapsuleIntegrityError(
+                    "Verification key provided, but raw JSON capsule is unsigned"
+                )
             try:
                 parsed = json.loads(data.decode("utf-8"))
                 bundle = CapsuleBundle.from_dict(parsed)
                 meta = {
                     "format": "json",
-                    "version": 1,
+                    "version": cls.VERSION,
                     "compressed": False,
                     "signed": False,
                     "compressed_size": len(data),
                     "uncompressed_size": len(data),
+                    "compression_ratio": 1.0,
                     "sha256": hashlib.sha256(data).hexdigest(),
                 }
                 return bundle, meta
+            except CapsuleFormatError:
+                raise
             except Exception as exc:
                 raise CapsuleFormatError(f"Invalid JSON .capsule file: {exc}") from exc
 
@@ -120,7 +205,7 @@ class CapsuleSerializer:
                 f"File too short ({len(data)} bytes) to be a valid binary .capsule archive"
             )
 
-        magic, version, flags, _reserved, payload_len, sha256_digest, signature = (
+        magic, version, flags, reserved, payload_len, sha256_digest, signature = (
             cls.HEADER_STRUCT.unpack(data[: cls.HEADER_STRUCT.size])
         )
 
@@ -129,6 +214,12 @@ class CapsuleSerializer:
 
         if version != cls.VERSION:
             raise CapsuleFormatError(f"Unsupported .capsule binary version: {version}")
+
+        if flags & ~cls.KNOWN_FLAGS_MASK:
+            raise CapsuleFormatError(f"Unsupported .capsule header flags: 0x{flags:02x}")
+
+        if reserved != 0:
+            raise CapsuleFormatError(f"Non-zero reserved header field: {reserved}")
 
         payload = data[cls.HEADER_STRUCT.size :]
         if len(payload) != payload_len:
@@ -139,27 +230,31 @@ class CapsuleSerializer:
         is_compressed = bool(flags & cls.FLAG_COMPRESSED)
         is_signed = bool(flags & cls.FLAG_SIGNED)
 
-        if verify_integrity and is_signed and sign_key:
-            sig_input = (
-                cls.MAGIC
-                + struct.pack(">BBHI", version, flags, 0, len(payload))
-                + sha256_digest
-                + payload
-            )
-            expected_sig = hmac.new(
-                sign_key.encode("utf-8"), sig_input, hashlib.sha256
-            ).digest()
-            if not hmac.compare_digest(signature, expected_sig):
-                raise CapsuleIntegrityError("HMAC-SHA256 signature verification failed")
-        elif verify_integrity and sign_key and not is_signed:
-            raise CapsuleIntegrityError("Verification key provided, but capsule is unsigned")
+        if verify_integrity:
+            if is_signed and not sign_key:
+                raise CapsuleIntegrityError(
+                    "Capsule is HMAC-signed; provide --sign-key (or CAPSULE_SIGN_KEY) to verify"
+                )
+            if is_signed and sign_key:
+                sig_input = (
+                    cls.MAGIC
+                    + struct.pack(">BBHI", version, flags, reserved, len(payload))
+                    + sha256_digest
+                    + payload
+                )
+                expected_sig = hmac.new(
+                    sign_key.encode("utf-8"), sig_input, hashlib.sha256
+                ).digest()
+                if not hmac.compare_digest(signature, expected_sig):
+                    raise CapsuleIntegrityError("HMAC-SHA256 signature verification failed")
+            elif sign_key and not is_signed:
+                raise CapsuleIntegrityError("Verification key provided, but capsule is unsigned")
 
         if is_compressed:
-            try:
-                raw_json_bytes = zlib.decompress(payload)
-            except zlib.error as exc:
-                raise CapsuleIntegrityError(f"Decompression failed (corrupted payload): {exc}") from exc
+            raw_json_bytes = cls._safe_decompress(payload)
         else:
+            if len(payload) > cls.MAX_DECOMPRESSED_BYTES:
+                raise CapsuleIntegrityError("Payload exceeds maximum allowed size")
             raw_json_bytes = payload
 
         if verify_integrity:
@@ -199,11 +294,10 @@ class CapsuleSerializer:
         """Writes a CapsuleBundle to disk and returns metadata about the written file."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        raw_bytes = cls.dumps_bytes(
+        raw_bytes, meta = cls._dumps_with_meta(
             bundle, compress=compress, sign_key=sign_key, raw_json=raw_json
         )
         target.write_bytes(raw_bytes)
-        _, meta = cls.loads_bytes(raw_bytes, sign_key=sign_key)
         meta["path"] = str(target.resolve())
         return meta
 
@@ -218,40 +312,13 @@ class CapsuleSerializer:
         target = Path(path)
         if not target.exists():
             raise FileNotFoundError(f"Capsule file not found: {target}")
+        if target.stat().st_size > cls.MAX_ARCHIVE_BYTES:
+            raise CapsuleFormatError(
+                f"Capsule file exceeds maximum allowed size ({cls.MAX_ARCHIVE_BYTES} bytes)"
+            )
         raw_bytes = target.read_bytes()
         bundle, meta = cls.loads_bytes(
             raw_bytes, sign_key=sign_key, verify_integrity=verify_integrity
         )
         meta["path"] = str(target.resolve())
         return bundle, meta
-
-    @classmethod
-    def verify(
-        cls,
-        file_path: Union[str, Path],
-        sign_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Verifies a .capsule file's format, SHA-256 digest, and optional HMAC signature."""
-        try:
-            bundle, meta = cls.load(file_path, sign_key=sign_key, verify_integrity=True)
-            return {
-                "valid": True,
-                "capsule_id": bundle.capsule_id,
-                "format": meta.get("format"),
-                "signed": meta.get("signed", False),
-                "sha256": meta.get("sha256"),
-                "compressed_size": meta.get("compressed_size"),
-                "uncompressed_size": meta.get("uncompressed_size"),
-                "error": None,
-            }
-        except Exception as exc:
-            return {
-                "valid": False,
-                "capsule_id": None,
-                "format": None,
-                "signed": False,
-                "sha256": None,
-                "compressed_size": 0,
-                "uncompressed_size": 0,
-                "error": f"{type(exc).__name__}: {exc}",
-            }

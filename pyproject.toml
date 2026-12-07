@@ -3,41 +3,38 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "capsule-cli"
-version = "1.1.0"
-description = "Localhost flight recorder and 2-second bug reproduction CLI for WSGI, ASGI, and HTTP services."
+name = "capsule-dev"
+version = "1.0.0"
+description = "Time-travel flight recorder and 2-second localhost bug reproduction CLI"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
-authors = [{ name = "Hau Le" }]
-keywords = [
-  "debugging",
-  "flight-recorder",
-  "wsgi",
-  "asgi",
-  "sqlite",
-  "replay",
-  "repro",
-  "http",
-  "cli",
-]
+license = "GPL-3.0-or-later"
+authors = [{name = "HauLTCE"}]
+keywords = ["debugging", "reproduction", "flight-recorder", "wsgi", "sqlite", "cli"]
 classifiers = [
-  "Development Status :: 5 - Production/Stable",
-  "Environment :: Console",
-  "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Debuggers",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+dev = ["build>=1.0", "twine>=5.0"]
+
+[project.urls]
+Homepage = "https://github.com/HauLTCE/capsule"
+Repository = "https://github.com/HauLTCE/capsule"
+Issues = "https://github.com/HauLTCE/capsule/issues"
 
 [project.scripts]
 capsule = "capsule.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
 include = ["capsule*"]
+exclude = ["tests*"]

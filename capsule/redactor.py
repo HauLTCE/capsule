@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import math
+import os
 import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 class SecretScrubber:
-    """Strips secrets from env configs, HTTP headers, bodies, URLs, and DB rows."""
+    """Strips secrets from env configs, HTTP headers, bodies, URLs, diffs, and DB rows."""
 
     # Key names that indicate sensitive values when matched case-insensitively
     SENSITIVE_KEY_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
@@ -66,6 +69,10 @@ class SecretScrubber:
             r"(^|_|-|\.)token($|_|-|\.)",
         )
     )
+
+    # CamelCase splitter so keys like `apiKey`, `accessToken`, `userPassword` match patterns above
+    _CAMEL_BOUNDARY_1 = re.compile(r"(.)([A-Z][a-z]+)")
+    _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
 
     # Keys that are explicitly safe even if they contain words like 'key'
     SAFE_KEY_WHITELIST: Set[str] = {
@@ -138,6 +145,7 @@ class SecretScrubber:
         ("GITLAB_TOKEN", re.compile(r"\bglpat-[0-9a-zA-Z\-_]{20,64}\b")),
         ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9a-zA-Z\-]{10,250}\b")),
         ("SLACK_WEBHOOK", re.compile(r"https://hooks\.slack\.com/services/T[0-9A-Z]{8,}/B[0-9A-Z]{8,}/[0-9a-zA-Z]{16,}")),
+        ("DISCORD_WEBHOOK", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{60,80}")),
         ("ANTHROPIC_API_KEY", re.compile(r"\bsk-ant-(?:api03-)?[0-9a-zA-Z\-_]{20,200}\b")),
         ("OPENAI_API_KEY", re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-)?[0-9a-zA-Z\-_]{20,200}\b")),
         ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
@@ -145,37 +153,36 @@ class SecretScrubber:
         ("TWILIO_KEY", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
         ("NPM_TOKEN", re.compile(r"\bnpm_[0-9a-zA-Z]{36}\b")),
         ("PYPI_TOKEN", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[0-9a-zA-Z\-_]{30,}\b")),
+        ("DIGITALOCEAN_TOKEN", re.compile(r"\bdop_v1_[0-9a-f]{64}\b")),
+        ("TELEGRAM_BOT_TOKEN", re.compile(r"\b[0-9]{8,10}:AA[0-9A-Za-z_\-]{33}\b")),
         ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")),
         ("BEARER_TOKEN", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")),
-        ("BASIC_AUTH", re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}")),
-        ("HUGGINGFACE_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
-        ("DISCORD_TOKEN", re.compile(r"\b[MN][A-Za-z\d]{23,28}\.[\w-]{6}\.[\w-]{27,}\b")),
-        ("MAILGUN_KEY", re.compile(r"\bkey-[0-9a-fA-F]{32}\b")),
-        ("AZURE_SAS_SIG", re.compile(r"(?i)(?<=[?&]sig=)[A-Za-z0-9%+/=]{24,}")),
-        ("SUPABASE_KEY", re.compile(r"\bsbp_[0-9a-fA-F]{40}\b")),
+        ("BASIC_AUTH", re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{4,}={0,2}")),
     )
 
-    EMAIL_PII_PATTERN: re.Pattern[str] = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-    IPV4_PII_PATTERN: re.Pattern[str] = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
-
     # Connection URI with embedded credentials: scheme://user:password@host...
+    # Uses greedy password group up to the last '@' before host so passwords with '@' are fully scrubbed.
     URI_CREDENTIAL_PATTERN: re.Pattern[str] = re.compile(
-        r"\b((?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|ftp|sftp|http|https)://[^:/@\s]+:)([^@\s]+)(@[^\s\"']+)",
+        r"\b((?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|ftp|sftp|http|https)://[^:/@\s]+:)([^\s\"']+)(@[^/@\s\"']+[^\s\"']*)",
         re.IGNORECASE,
     )
 
-    # Candidate credit card pattern (13 to 19 digits, optionally separated by spaces or dashes)
+    # Candidate credit card pattern without catastrophic backtracking (13 to 19 digits)
     CREDIT_CARD_CANDIDATE: re.Pattern[str] = re.compile(
-        r"\b(?:\d[ -]*?){13,19}\b"
+        r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"
     )
 
-    # UUID pattern to avoid false positives
+    # Embedded token candidate for entropy scanning inside multi-word text
+    EMBEDDED_TOKEN_CANDIDATE: re.Pattern[str] = re.compile(
+        r"(?<![A-Za-z0-9_./\-:])([A-Za-z0-9_\-+/=]{24,512})(?![A-Za-z0-9_./\-:])"
+    )
+
+    # UUID and Git SHA patterns to avoid false positives
     UUID_PATTERN: re.Pattern[str] = re.compile(
         r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     )
-
-    # Git SHA pattern to avoid false positives
     GIT_SHA_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{40}$")
+    HEX_SECRET_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{32,128}$")
 
     def __init__(
         self,
@@ -184,29 +191,39 @@ class SecretScrubber:
         custom_safe_keys: Optional[Iterable[str]] = None,
         enable_entropy_detection: bool = True,
         entropy_threshold: float = 4.35,
-        redact_pii: bool = False,
+        hash_salt: Optional[bytes] = None,
     ) -> None:
         self.strict_mode = strict_mode
         self.custom_sensitive_keys = {k.lower() for k in (custom_sensitive_keys or [])}
         self.custom_safe_keys = {k.lower() for k in (custom_safe_keys or [])}
         self.enable_entropy_detection = enable_entropy_detection
         self.entropy_threshold = entropy_threshold
-        self.redact_pii = redact_pii
+        # Per-instance random salt prevents cross-capsule offline brute-force while keeping
+        # placeholders deterministic for equality comparisons within a single capsule.
+        self._hash_salt = hash_salt if hash_salt is not None else os.urandom(16)
         self.redacted_count: int = 0
         self.redacted_keys: List[str] = []
 
-    def _record_redaction(self, key_label: str) -> None:
+    def record_redaction(self, key_label: str) -> None:
+        """Records a redaction event for summary reporting."""
         self.redacted_count += 1
         if key_label and key_label not in self.redacted_keys:
             self.redacted_keys.append(key_label)
 
+    # Backwards-compatible alias
+    _record_redaction = record_redaction
+
     def make_placeholder(self, raw_value: str, category: str = "SECRET") -> str:
-        """Creates a deterministic redaction placeholder so equality comparisons still work."""
-        if not raw_value:
-            return f"[REDACTED:{category}:EMPTY]"
+        """Creates a deterministic redaction placeholder scoped to this scrubber instance."""
         if self.strict_mode:
             return "[REDACTED]"
-        digest = hashlib.sha256(raw_value.encode("utf-8", errors="replace")).hexdigest()[:6]
+        if not raw_value:
+            return f"[REDACTED:{category}:EMPTY]"
+        digest = hmac.new(
+            self._hash_salt,
+            raw_value.encode("utf-8", errors="replace"),
+            hashlib.sha256,
+        ).hexdigest()[:8]
         return f"[REDACTED:{category}:{digest}]"
 
     @staticmethod
@@ -238,6 +255,11 @@ class SecretScrubber:
                 checksum += d
         return checksum % 10 == 0
 
+    @classmethod
+    def _normalize_key(cls, key: str) -> str:
+        s1 = cls._CAMEL_BOUNDARY_1.sub(r"\1_\2", key)
+        return cls._CAMEL_BOUNDARY_2.sub(r"\1_\2", s1).lower()
+
     def is_sensitive_key(self, key: str, value: Any = None) -> bool:
         """Determines whether a dictionary/header/env key name represents a secret."""
         if not key:
@@ -245,10 +267,11 @@ class SecretScrubber:
         key_clean = key.strip()
         key_lower = key_clean.lower()
 
-        if key_lower in self.custom_safe_keys:
-            return False
+        # Fail-closed: explicit custom_sensitive_keys take precedence over custom_safe_keys
         if key_lower in self.custom_sensitive_keys:
             return True
+        if key_lower in self.custom_safe_keys:
+            return False
 
         # Special case: POSIX 'PWD' environment variable is working directory (starts with / or C:\)
         if key_clean == "PWD" and isinstance(value, str) and (
@@ -259,28 +282,32 @@ class SecretScrubber:
         if key_lower in self.SAFE_KEY_WHITELIST:
             return False
 
+        key_norm = self._normalize_key(key_clean)
         for pattern in self.SENSITIVE_KEY_PATTERNS:
-            if pattern.search(key_lower):
+            if pattern.search(key_lower) or (key_norm != key_lower and pattern.search(key_norm)):
                 return True
         return False
 
     def _looks_like_high_entropy_secret(self, value: str) -> bool:
-        """Checks if a standalone token looks like a random cryptographic secret."""
+        """Checks if a token looks like a random cryptographic secret."""
         if not self.enable_entropy_detection:
             return False
         val = value.strip()
         if len(val) < 24 or len(val) > 512 or " " in val or "\n" in val:
             return False
         if (
-            val.startswith("/")
+            "[REDACTED" in val
+            or "://" in val
+            or val.startswith("/")
             or val.startswith("./")
             or val.startswith("../")
-            or val.startswith("http://")
-            or val.startswith("https://")
             or self.UUID_PATTERN.match(val)
             or self.GIT_SHA_PATTERN.match(val)
         ):
             return False
+        # Detect long high-entropy hex keys (e.g. 64-char HMAC/AES hex keys, excluding 40-char git SHAs)
+        if self.HEX_SECRET_PATTERN.match(val) and len(val) != 40:
+            return self.shannon_entropy(val) >= 3.5
         has_lower = any(c.islower() for c in val)
         has_upper = any(c.isupper() for c in val)
         has_digit = any(c.isdigit() for c in val)
@@ -300,7 +327,7 @@ class SecretScrubber:
             prefix, secret_part, suffix = match.group(1), match.group(2), match.group(3)
             if secret_part.startswith("[REDACTED"):
                 return match.group(0)
-            self._record_redaction(key_hint or "URI_PASSWORD")
+            self.record_redaction(key_hint or "URI_PASSWORD")
             return f"{prefix}{self.make_placeholder(secret_part, 'URI_PASSWORD')}{suffix}"
 
         result = self.URI_CREDENTIAL_PATTERN.sub(_replace_uri, result)
@@ -309,7 +336,9 @@ class SecretScrubber:
         for category, pattern in self.VALUE_PATTERNS:
             def _replace_pat(match: re.Match[str], cat: str = category) -> str:
                 raw = match.group(0)
-                self._record_redaction(key_hint or cat)
+                if raw.startswith("[REDACTED"):
+                    return raw
+                self.record_redaction(key_hint or cat)
                 return self.make_placeholder(raw, cat)
 
             result = pattern.sub(_replace_pat, result)
@@ -318,47 +347,39 @@ class SecretScrubber:
         def _replace_cc(match: re.Match[str]) -> str:
             candidate = match.group(0)
             if self.is_luhn_valid(candidate):
-                self._record_redaction(key_hint or "CREDIT_CARD")
+                self.record_redaction(key_hint or "CREDIT_CARD")
                 return self.make_placeholder(candidate, "CREDIT_CARD")
             return candidate
 
         result = self.CREDIT_CARD_CANDIDATE.sub(_replace_cc, result)
 
-        # 4. Check high-entropy standalone token
-        if result == text and self._looks_like_high_entropy_secret(result):
-            self._record_redaction(key_hint or "HIGH_ENTROPY_TOKEN")
-            return self.make_placeholder(result, "HIGH_ENTROPY")
+        # 4. Check high-entropy standalone or embedded tokens (even if earlier patterns matched elsewhere)
+        if self.enable_entropy_detection:
+            if self._looks_like_high_entropy_secret(result):
+                self.record_redaction(key_hint or "HIGH_ENTROPY_TOKEN")
+                return self.make_placeholder(result, "HIGH_ENTROPY")
 
-        # 5. Optional PII scrubbing (emails and non-loopback IPv4 addresses)
-        if self.redact_pii:
-            def _sub_email(m: re.Match[str]) -> str:
-                self._record_redaction(key_hint or "pii.email")
-                return self.make_placeholder(m.group(0), "PII_EMAIL")
+            def _replace_embedded_entropy(match: re.Match[str]) -> str:
+                tok = match.group(1)
+                if self._looks_like_high_entropy_secret(tok):
+                    self.record_redaction(key_hint or "HIGH_ENTROPY_TOKEN")
+                    return self.make_placeholder(tok, "HIGH_ENTROPY")
+                return tok
 
-            def _sub_ip(m: re.Match[str]) -> str:
-                ip = m.group(0)
-                if ip in ("127.0.0.1", "0.0.0.0"):
-                    return ip
-                self._record_redaction(key_hint or "pii.ipv4")
-                return self.make_placeholder(ip, "PII_IP")
-
-            result = self.EMAIL_PII_PATTERN.sub(_sub_email, result)
-            result = self.IPV4_PII_PATTERN.sub(_sub_ip, result)
+            result = self.EMBEDDED_TOKEN_CANDIDATE.sub(_replace_embedded_entropy, result)
 
         return result
 
     def scrub_url(self, url: str) -> str:
-        """Scrubs credentials and sensitive query parameters from a URL."""
+        """Scrubs credentials, sensitive path tokens, and sensitive query parameters from a URL."""
         if not url or not isinstance(url, str):
             return url
         try:
-            # First scrub any embedded user:password@host credentials via URI_CREDENTIAL_PATTERN
-            # (handles passwords containing '#' or '?' before urlsplit runs)
             def _replace_uri(match: re.Match[str]) -> str:
                 prefix, secret_part, suffix = match.group(1), match.group(2), match.group(3)
                 if secret_part.startswith("[REDACTED"):
                     return match.group(0)
-                self._record_redaction("URI_PASSWORD")
+                self.record_redaction("URI_PASSWORD")
                 return f"{prefix}{self.make_placeholder(secret_part, 'URI_PASSWORD')}{suffix}"
 
             pre_scrubbed = self.URI_CREDENTIAL_PATTERN.sub(_replace_uri, url)
@@ -369,21 +390,28 @@ class SecretScrubber:
                 if ":" in userinfo:
                     user, pwd = userinfo.split(":", 1)
                     if not pwd.startswith("[REDACTED"):
-                        self._record_redaction("URL_PASSWORD")
+                        self.record_redaction("URL_PASSWORD")
                         pwd = self.make_placeholder(pwd, "URI_PASSWORD")
                     netloc = f"{user}:{pwd}@{hostinfo}"
+            path = parts.path
+            if path:
+                scrubbed_segs = [
+                    self.scrub_string(seg, key_hint="url.path") if seg else seg
+                    for seg in path.split("/")
+                ]
+                path = "/".join(scrubbed_segs)
             query = parts.query
             if query:
                 q_pairs = parse_qsl(query, keep_blank_values=True)
                 scrubbed_pairs = []
                 for k, v in q_pairs:
                     if self.is_sensitive_key(k, v):
-                        self._record_redaction(f"query.{k}")
+                        self.record_redaction(f"query.{k}")
                         scrubbed_pairs.append((k, self.make_placeholder(v, "QUERY_SECRET")))
                     else:
                         scrubbed_pairs.append((k, self.scrub_string(v, key_hint=f"query.{k}")))
                 query = urlencode(scrubbed_pairs)
-            return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+            return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
         except Exception:
             return self.scrub_string(url, key_hint="url")
 
@@ -397,10 +425,13 @@ class SecretScrubber:
             if (stripped.startswith("{") and stripped.endswith("}")) or (
                 stripped.startswith("[") and stripped.endswith("]")
             ):
+                before_count = self.redacted_count
                 try:
                     parsed = json.loads(value)
                     scrubbed_json = self.scrub_value(parsed, key_hint=key_hint)
-                    return json.dumps(scrubbed_json, sort_keys=True)
+                    if self.redacted_count > before_count:
+                        return json.dumps(scrubbed_json, separators=(",", ":"), sort_keys=True)
+                    return value
                 except Exception:
                     pass
             return self.scrub_string(value, key_hint=key_hint)
@@ -414,7 +445,7 @@ class SecretScrubber:
                     if v is None:
                         out[k_str] = None
                     else:
-                        self._record_redaction(full_key)
+                        self.record_redaction(full_key)
                         out[k_str] = self.make_placeholder(str(v), "SECRET")
                 else:
                     out[k_str] = self.scrub_value(v, key_hint=full_key)
@@ -424,9 +455,9 @@ class SecretScrubber:
             return [self.scrub_value(item, key_hint=key_hint) for item in value]
 
         if isinstance(value, tuple):
-            return [self.scrub_value(item, key_hint=key_hint) for item in value]
+            return tuple(self.scrub_value(item, key_hint=key_hint) for item in value)
 
-        return str(value)
+        return self.scrub_string(str(value), key_hint=key_hint)
 
     def scrub_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
         """Scrubs HTTP request or response headers."""
@@ -435,14 +466,14 @@ class SecretScrubber:
         scrubbed: Dict[str, str] = {}
         for k, v in headers.items():
             if self.is_sensitive_key(k, v):
-                self._record_redaction(f"header.{k}")
+                self.record_redaction(f"header.{k}")
                 scrubbed[k] = self.make_placeholder(str(v), "HEADER_SECRET")
             else:
                 scrubbed[k] = self.scrub_string(str(v), key_hint=f"header.{k}")
         return scrubbed
 
     def scrub_http_body(self, body: Optional[str], content_type: str = "") -> Optional[str]:
-        """Scrubs an HTTP request or response body (JSON, form-urlencoded, or raw text)."""
+        """Scrubs an HTTP request or response body (JSON, form-urlencoded, multipart, or raw text)."""
         if body is None or body == "":
             return body
 
@@ -452,10 +483,13 @@ class SecretScrubber:
         if "application/json" in ctype or (
             stripped.startswith("{") and stripped.endswith("}")
         ) or (stripped.startswith("[") and stripped.endswith("]")):
+            before_count = self.redacted_count
             try:
                 parsed = json.loads(body)
                 scrubbed = self.scrub_value(parsed, key_hint="body")
-                return json.dumps(scrubbed, indent=2, sort_keys=True)
+                if self.redacted_count > before_count:
+                    return json.dumps(scrubbed, separators=(",", ":"), sort_keys=True)
+                return body
             except Exception:
                 pass
 
@@ -468,7 +502,7 @@ class SecretScrubber:
                     out_pairs = []
                     for k, v in pairs:
                         if self.is_sensitive_key(k, v):
-                            self._record_redaction(f"form.{k}")
+                            self.record_redaction(f"form.{k}")
                             out_pairs.append((k, self.make_placeholder(v, "FORM_SECRET")))
                         else:
                             out_pairs.append((k, self.scrub_string(v, key_hint=f"form.{k}")))
@@ -476,14 +510,44 @@ class SecretScrubber:
             except Exception:
                 pass
 
+        if "multipart/form-data" in ctype:
+            # Scrub sensitive named multipart fields as well as raw secret patterns
+            def _scrub_part(match: re.Match[str]) -> str:
+                header_part, field_name, val_part = match.group(1), match.group(2), match.group(3)
+                if self.is_sensitive_key(field_name, val_part):
+                    self.record_redaction(f"multipart.{field_name}")
+                    return f"{header_part}{self.make_placeholder(val_part.strip(), 'FORM_SECRET')}"
+                return f"{header_part}{self.scrub_string(val_part, key_hint=f'multipart.{field_name}')}"
+
+            body = re.sub(
+                r'(Content-Disposition:[^\r\n]*name="([^"]+)"[^\r\n]*\r?\n(?:\r?\n|[^\r\n]*\r?\n\r?\n))([\s\S]*?)(?=\r?\n--|\Z)',
+                _scrub_part,
+                body,
+            )
+            return self.scrub_string(body, key_hint="body")
+
         return self.scrub_string(body, key_hint="body")
+
+    def scrub_base64_body(self, body_b64: Optional[str], content_type: str = "") -> Optional[str]:
+        """Scrubs a base64-encoded body if it decodes to UTF-8 text."""
+        if not body_b64:
+            return body_b64
+        try:
+            raw = base64.b64decode(body_b64.encode("ascii"))
+            text = raw.decode("utf-8")
+        except Exception:
+            return body_b64
+        scrubbed = self.scrub_http_body(text, content_type)
+        if scrubbed == text:
+            return body_b64
+        return base64.b64encode((scrubbed or "").encode("utf-8")).decode("ascii")
 
     def scrub_env_dict(self, env: Dict[str, str]) -> Dict[str, str]:
         """Scrubs a dictionary of environment variables."""
         out: Dict[str, str] = {}
         for k, v in sorted(env.items()):
             if self.is_sensitive_key(k, v):
-                self._record_redaction(f"env.{k}")
+                self.record_redaction(f"env.{k}")
                 out[k] = self.make_placeholder(str(v), "ENV_SECRET")
             else:
                 out[k] = self.scrub_string(str(v), key_hint=f"env.{k}")
@@ -497,19 +561,18 @@ class SecretScrubber:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
+            if re.match(r"^export\s+", line):
+                line = re.sub(r"^export\s+", "", line, count=1).strip()
             if "=" not in line:
                 continue
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip()
-            if len(val) >= 2 and (
-                (val.startswith('"') and val.endswith('"'))
-                or (val.startswith("'") and val.endswith("'"))
-            ):
+            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+                val = val[1:-1].replace('\\"', '"').replace("\\n", "\n")
+            elif len(val) >= 2 and val.startswith("'") and val.endswith("'"):
                 val = val[1:-1]
-            elif " #" in val:
+            elif " #" in val and "://" not in val:
                 val = val.split(" #", 1)[0].strip()
             if key:
                 result[key] = val
