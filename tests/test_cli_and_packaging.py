@@ -1,4 +1,4 @@
-"""CLI contract, packaging metadata, and edge-case tests for capsule."""
+"""Expanded CLI contract, security hardening, and edge-case tests for capsule."""
 
 from __future__ import annotations
 
@@ -37,11 +37,13 @@ class TestCapsuleCliAndPackaging(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(expected, proc.stdout + proc.stderr)
 
-    def test_help_flag(self) -> None:
+    def test_help_and_subcommand_help(self) -> None:
         proc = _run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for subcmd in ("pack", "replay", "inspect", "diff", "proxy", "demo", "doctor"):
             self.assertIn(subcmd, proc.stdout)
+            sub_help = _run_cli(subcmd, "--help")
+            self.assertEqual(sub_help.returncode, 0, sub_help.stderr)
 
     def test_doctor_json_output(self) -> None:
         proc = _run_cli("doctor", "--json")
@@ -49,15 +51,42 @@ class TestCapsuleCliAndPackaging(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertIsInstance(payload, dict)
 
-    def test_unknown_command_exits_nonzero(self) -> None:
-        proc = _run_cli("not-a-real-command")
-        self.assertNotEqual(proc.returncode, 0)
-
-    def test_inspect_missing_file_exits_nonzero(self) -> None:
+    def test_unknown_command_and_missing_files_exit_nonzero(self) -> None:
+        self.assertNotEqual(_run_cli("not-a-real-command").returncode, 0)
         with tempfile.TemporaryDirectory() as tmp:
             missing = pathlib.Path(tmp) / "does_not_exist.capsule"
-            proc = _run_cli("inspect", str(missing))
+            self.assertNotEqual(_run_cli("inspect", str(missing)).returncode, 0)
+            self.assertNotEqual(_run_cli("replay", str(missing)).returncode, 0)
+            self.assertNotEqual(_run_cli("diff", str(missing), str(missing)).returncode, 0)
+
+    def test_inspect_corrupt_capsule_exits_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt = pathlib.Path(tmp) / "corrupt.capsule"
+            corrupt.write_bytes(b"not-a-valid-capsule-archive")
+            proc = _run_cli("inspect", str(corrupt))
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_pack_empty_state_dir_exits_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = _run_cli("pack", "--state-dir", tmp, "--out", str(pathlib.Path(tmp) / "out.capsule"))
+            self.assertNotEqual(proc.returncode, 0)
+
+    def test_proxy_rejects_non_http_target_scheme(self) -> None:
+        from capsule.recorder import CapsuleProxy
+
+        for bad_url in ("file:///etc/passwd", "ftp://example.com", "javascript:alert(1)", "not-a-url"):
+            with self.assertRaises(ValueError):
+                CapsuleProxy(target_base_url=bad_url)
+
+    def test_redactor_handles_malformed_json_and_form_gracefully(self) -> None:
+        from capsule.redactor import SecretScrubber
+
+        scrubber = SecretScrubber()
+        bad_json = "{not valid json: password=supersecret123"
+        out = scrubber.scrub_body(bad_json, content_type="application/json")
+        self.assertIsInstance(out, str)
+        bad_val = scrubber.scrub_value("{broken", key_hint="payload")
+        self.assertIsInstance(bad_val, str)
 
 
 if __name__ == "__main__":

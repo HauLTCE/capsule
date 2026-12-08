@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,8 @@ from urllib.parse import quote
 from .models import CapsuleReplayError, DatabaseSlice, DbTableSnapshot, HttpExchange
 from .redactor import SecretScrubber
 
+
+_logger = logging.getLogger(__name__)
 
 def _quote_ident(name: str) -> str:
     """Safely double-quote a SQLite identifier, escaping embedded double quotes."""
@@ -337,8 +340,8 @@ class DatabaseSnapshotter:
             try:
                 parsed = json.loads(exchange.request_body)
                 _walk_json(parsed)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                _logger.debug("Ignoring non-JSON request body while extracting hints: %s", exc)
 
         return hints
 
@@ -411,7 +414,7 @@ class DatabaseSnapshotter:
                     if remaining <= 0:
                         return seen_rows
                     cur.execute(
-                        f"SELECT * FROM {q_tbl} WHERE {q_col} IN ({placeholders}) LIMIT ?",
+                        f"SELECT * FROM {q_tbl} WHERE {q_col} IN ({placeholders}) LIMIT ?",  # noqa: S608
                         (*chunk, remaining),
                     )
                     for r in cur.fetchall():
@@ -434,7 +437,7 @@ class DatabaseSnapshotter:
             return []
         where_sql = " AND ".join(clauses)
         cur.execute(
-            f"SELECT * FROM {q_tbl} WHERE {where_sql} LIMIT ?",
+            f"SELECT * FROM {q_tbl} WHERE {where_sql} LIMIT ?",  # noqa: S608
             (*params, self.max_rows_per_table),
         )
         return [dict(r) for r in cur.fetchall()]
@@ -525,7 +528,7 @@ class DatabaseSnapshotter:
                     for r in cur.fetchall()
                 ]
 
-                cur.execute(f"SELECT COUNT(*) AS cnt FROM {q_tbl}")
+                cur.execute(f"SELECT COUNT(*) AS cnt FROM {q_tbl}")  # noqa: S608
                 total_rows = int(cur.fetchone()["cnt"])
 
                 table_meta[tbl_name] = {
@@ -610,7 +613,7 @@ class DatabaseSnapshotter:
                     or total_rows <= self.small_table_threshold
                 ):
                     cur.execute(
-                        f"SELECT * FROM {_quote_ident(tbl_name)} LIMIT ?",
+                        f"SELECT * FROM {_quote_ident(tbl_name)} LIMIT ?",  # noqa: S608
                         (self.max_rows_per_table,),
                     )
                     matched_rows = [dict(r) for r in cur.fetchall()]
@@ -729,7 +732,7 @@ class DatabaseReplayer:
                         DatabaseSnapshotter._deserialize_cell(row[c]) for c in cols
                     ]
                     insert_sql = (
-                        f"INSERT OR REPLACE INTO {q_tbl} ({col_list_sql}) VALUES ({placeholders})"
+                        f"INSERT OR REPLACE INTO {q_tbl} ({col_list_sql}) VALUES ({placeholders})"  # noqa: S608
                     )
                     cur.execute(insert_sql, values)
                     count += 1

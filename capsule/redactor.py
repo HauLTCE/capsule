@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import hashlib
 import hmac
 import json
@@ -12,6 +13,8 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+
+_logger = logging.getLogger(__name__)
 
 class SecretScrubber:
     """Strips secrets from env configs, HTTP headers, bodies, URLs, diffs, and DB rows."""
@@ -432,8 +435,8 @@ class SecretScrubber:
                     if self.redacted_count > before_count:
                         return json.dumps(scrubbed_json, separators=(",", ":"), sort_keys=True)
                     return value
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    _logger.debug("String value is not valid JSON: %s", exc)
             return self.scrub_string(value, key_hint=key_hint)
 
         if isinstance(value, dict):
@@ -490,8 +493,8 @@ class SecretScrubber:
                 if self.redacted_count > before_count:
                     return json.dumps(scrubbed, separators=(",", ":"), sort_keys=True)
                 return body
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                _logger.debug("Body is not valid JSON: %s", exc)
 
         if "application/x-www-form-urlencoded" in ctype or (
             "=" in stripped and "&" in stripped and "\n" not in stripped and not stripped.startswith("<")
@@ -507,8 +510,8 @@ class SecretScrubber:
                         else:
                             out_pairs.append((k, self.scrub_string(v, key_hint=f"form.{k}")))
                     return urlencode(out_pairs)
-            except Exception:
-                pass
+            except (TypeError, ValueError) as exc:
+                _logger.debug("Body is not valid form-urlencoded data: %s", exc)
 
         if "multipart/form-data" in ctype:
             # Scrub sensitive named multipart fields as well as raw secret patterns

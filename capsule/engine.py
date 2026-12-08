@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import base64
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
@@ -36,6 +38,8 @@ from .models import (
 from .recorder import CapsuleWSGIMiddleware, FlightRecorder
 from .redactor import SecretScrubber
 from .serializer import CapsuleSerializer
+
+_logger = logging.getLogger(__name__)
 
 _ENV_LOCK = threading.Lock()
 
@@ -244,7 +248,8 @@ class CapsulePacker:
                         dotenv_path.read_text(encoding="utf-8")
                     )
                     dotenv_map[dotenv_path.name] = scrubber.scrub_env_dict(parsed)
-                except Exception:
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    _logger.debug("Skipping unreadable dotenv file %s: %s", dotenv_path, exc)
                     continue
 
         # 3. Collect JSON config files if present
@@ -257,7 +262,8 @@ class CapsulePacker:
                     config_files[cfg_name] = scrubber.scrub_value(
                         parsed_cfg, key_hint=cfg_name
                     )
-                except Exception:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    _logger.debug("Skipping unreadable JSON config %s: %s", cfg_path, exc)
                     continue
 
         runtime_info = {
@@ -530,7 +536,10 @@ class CapsuleReplayer:
         elif exchange.request_body_base64:
             body_bytes = base64.b64decode(exchange.request_body_base64.encode("ascii"))
 
-        req = urllib.request.Request(
+        parsed_url = urlsplit(url)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise ValueError(f"Unsupported replay URL scheme: {url!r}")
+        req = urllib.request.Request(  # noqa: S310 - scheme validated above
             url,
             data=body_bytes,
             headers=headers,
@@ -546,7 +555,7 @@ class CapsuleReplayer:
         tb_str: Optional[str] = None
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
                 resp_status = resp.status
                 resp_headers = dict(resp.headers.items())
                 resp_body_str = resp.read().decode("utf-8", errors="replace")
@@ -575,8 +584,8 @@ class CapsuleReplayer:
                     error_type = parsed.get("error") or parsed.get("error_type") or error_type
                     error_msg = parsed.get("message") or parsed.get("detail") or error_msg
                     tb_str = parsed.get("traceback") or tb_str
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                _logger.debug("Replay error response body is not JSON: %s", exc)
 
         return {
             "status_code": resp_status,
@@ -1201,9 +1210,9 @@ def setup_demo_environment(project_dir: Union[str, Path]) -> Dict[str, Any]:
 
         try:
             base_url = f"http://127.0.0.1:{bound_port}"
-            with urllib.request.urlopen(f"{base_url}/api/v1/health", timeout=5) as resp:
+            with urllib.request.urlopen(f"{base_url}/api/v1/health", timeout=5) as resp:  # noqa: S310 - localhost demo
                 resp.read()
-            with urllib.request.urlopen(f"{base_url}/api/v1/cart/42", timeout=5) as resp:
+            with urllib.request.urlopen(f"{base_url}/api/v1/cart/42", timeout=5) as resp:  # noqa: S310 - localhost demo
                 resp.read()
 
             checkout_body = json.dumps(
@@ -1215,7 +1224,7 @@ def setup_demo_environment(project_dir: Union[str, Path]) -> Dict[str, Any]:
                     "client_secret": base64.b64decode("c2tfbGl2ZV81MU56OWFCQ2RFZkdoSWpLbE1uT3BRclN0VXZXeFl6MTIzNDU2").decode(),
                 }
             ).encode("utf-8")
-            req = urllib.request.Request(
+            req = urllib.request.Request(  # noqa: S310 - localhost demo
                 f"{base_url}/api/v1/checkout",
                 data=checkout_body,
                 headers={
@@ -1226,7 +1235,7 @@ def setup_demo_environment(project_dir: Union[str, Path]) -> Dict[str, Any]:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 - localhost demo
                     resp.read()
             except urllib.error.HTTPError as err:
                 err.close()

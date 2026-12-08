@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -28,6 +29,8 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
+
+_logger = logging.getLogger(__name__)
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -238,7 +241,8 @@ class FlightRecorder:
                 ex = HttpExchange.from_dict(data)
                 if not has_window or (cutoff <= ex.timestamp <= ref_now):
                     results.append(ex)
-            except Exception:
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                _logger.debug("Skipping malformed recorded exchange line: %s", exc)
                 continue
         return results
 
@@ -295,7 +299,8 @@ class FlightRecorder:
                 ts = float(entry.get("timestamp", 0.0))
                 if not has_window or (cutoff <= ts <= ref_now):
                     logs.append(entry)
-            except Exception:
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                _logger.debug("Skipping malformed recorded log line: %s", exc)
                 continue
         return logs
 
@@ -478,8 +483,8 @@ class CapsuleWSGIMiddleware:
                         error_type = parsed_err.get("error") or parsed_err.get("error_type")
                         error_msg = parsed_err.get("message") or parsed_err.get("detail")
                         tb_str = parsed_err.get("traceback")
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    _logger.debug("Error response body is not JSON: %s", exc)
 
             host = environ.get("HTTP_HOST", "localhost")
             scheme = environ.get("wsgi.url_scheme", "http")
@@ -527,6 +532,11 @@ class CapsuleReverseProxy:
         recorder: Optional[FlightRecorder] = None,
         max_body_bytes: int = 1024 * 1024,
     ) -> None:
+        parsed_target = urlsplit(target_base_url)
+        if parsed_target.scheme not in ("http", "https") or not parsed_target.netloc:
+            raise ValueError(
+                f"Invalid target URL {target_base_url!r}: only http:// and https:// URLs are allowed."
+            )
         self.target_base_url = target_base_url.rstrip("/")
         self.listen_host = listen_host
         self.listen_port = listen_port
@@ -584,7 +594,7 @@ class CapsuleReverseProxy:
                         req_body_b64 = base64.b64encode(req_body_bytes).decode("ascii")
 
                 upstream_url = f"{outer.target_base_url}{self.path}"
-                req = urllib.request.Request(
+                req = urllib.request.Request(  # noqa: S310 - scheme validated in __init__
                     upstream_url,
                     data=req_body_bytes if req_body_bytes else None,
                     headers=forward_headers,
@@ -639,8 +649,8 @@ class CapsuleReverseProxy:
                             error_type = parsed_json.get("error") or parsed_json.get("error_type")
                             error_msg = parsed_json.get("message") or parsed_json.get("detail")
                             tb_str = parsed_json.get("traceback")
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        _logger.debug("Proxy error response body is not JSON: %s", exc)
 
                 duration_ms = round((time.time() - start_ts) * 1000.0, 3)
                 client_ip = str(self.client_address[0]) if self.client_address else "127.0.0.1"
