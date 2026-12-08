@@ -66,24 +66,26 @@ class TestCapsuleCliAndPackaging(unittest.TestCase):
             proc = _run_cli("inspect", str(corrupt))
             self.assertNotEqual(proc.returncode, 0)
 
-    def test_pack_empty_state_dir_exits_nonzero(self) -> None:
+    def test_pack_empty_state_dir_runs_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            proc = _run_cli("pack", "--state-dir", tmp, "--out", str(pathlib.Path(tmp) / "out.capsule"))
-            self.assertNotEqual(proc.returncode, 0)
+            out_file = pathlib.Path(tmp) / "out.capsule"
+            proc = _run_cli("pack", "--state-dir", tmp, "--repo", tmp, "--out", str(out_file), "--json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(out_file.is_file())
 
     def test_proxy_rejects_non_http_target_scheme(self) -> None:
-        from capsule.recorder import CapsuleProxy
+        from capsule.recorder import CapsuleReverseProxy
 
         for bad_url in ("file:///etc/passwd", "ftp://example.com", "javascript:alert(1)", "not-a-url"):
             with self.assertRaises(ValueError):
-                CapsuleProxy(target_base_url=bad_url)
+                CapsuleReverseProxy(target_base_url=bad_url)
 
     def test_redactor_handles_malformed_json_and_form_gracefully(self) -> None:
         from capsule.redactor import SecretScrubber
 
         scrubber = SecretScrubber()
         bad_json = "{not valid json: password=supersecret123"
-        out = scrubber.scrub_body(bad_json, content_type="application/json")
+        out = scrubber.scrub_http_body(bad_json, content_type="application/json")
         self.assertIsInstance(out, str)
         bad_val = scrubber.scrub_value("{broken", key_hint="payload")
         self.assertIsInstance(bad_val, str)
